@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Lode Web · open and create Lode archives in your browser</title>
+  <meta name="description" content="Open, check, repair and create Lode archives in your browser. Runs entirely on your device: nothing is uploaded.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0a1530">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="css/app.css">
+  <script type="module" src="js/app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="./" aria-label="Lode Web, start over">
+      <img src="icon.svg" alt="" width="36" height="36">
+      <span><b>Lode</b> Web</span>
+    </a>
+    <span class="local" title="Lode runs inside this tab. Your files never leave your device.">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 4.5 3.4 8.3 8 9 4.6-.7 8-4.5 8-9V6l-8-3Z"/><path d="m9 12 2 2 4-4"/></svg>
+      <span>Runs on your device · nothing is uploaded</span>
+    </span>
+    <button class="icon-btn" type="button" data-theme-toggle aria-label="Switch between light and dark">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
+    </button>
+  </header>
+
+  <main>
+    <section class="intro" data-intro>
+      <h1>Your <span class="gold">Lode</span> archives, in any browser.</h1>
+      <p class="lead">Open a <code>.lode</code> archive to browse it, download files, check it and repair it, or make a new one, with or without a password. It's the same Lode code as the desktop app, compiled to run inside this page.</p>
+    </section>
+
+    <div class="tabs" role="tablist" aria-label="What do you want to do?">
+      <button role="tab" id="tab-open" aria-controls="panel-open" aria-selected="true" data-tab="open">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+        Open an archive
+      </button>
+      <button role="tab" id="tab-create" aria-controls="panel-create" aria-selected="false" data-tab="create" tabindex="-1">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+        Create an archive
+      </button>
+    </div>
+
+    <!-- ============================================================ open -->
+    <section class="panel" id="panel-open" role="tabpanel" aria-labelledby="tab-open">
+      <label class="drop" data-drop="open">
+        <input type="file" accept=".lode,application/octet-stream" data-open-input hidden>
+        <span class="drop__icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 16V4m0 0-4 4m4-4 4 4"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg></span>
+        <b>Drop a <code>.lode</code> archive here</b>
+        <span class="muted">or <u>choose a file</u></span>
+      </label>
+
+      <form class="unlock" data-unlock hidden>
+        <div class="unlock__icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg></div>
+        <div class="unlock__body">
+          <h2>This archive is encrypted</h2>
+          <p class="muted">Even its file names are hidden. Enter its password to open it.</p>
+          <div class="row">
+            <input type="password" name="password" autocomplete="current-password" placeholder="Password" required aria-label="Archive password">
+            <button class="btn btn--primary" type="submit">Unlock</button>
+          </div>
+          <p class="error" data-unlock-error role="alert" hidden></p>
+        </div>
+      </form>
+
+      <div class="archive" data-archive hidden>
+        <div class="archive__head">
+          <div class="archive__title">
+            <img src="icon.svg" alt="" width="44" height="44">
+            <div>
+              <h2 data-archive-name>archive.lode</h2>
+              <p class="muted" data-archive-sub></p>
+            </div>
+          </div>
+          <div class="archive__actions">
+            <button class="btn btn--primary" type="button" data-action="zip">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v12m0 0-4-4m4 4 4-4M4 20h16"/></svg>Download all (.zip)
+            </button>
+            <button class="btn" type="button" data-action="check">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 4.5 3.4 8.3 8 9 4.6-.7 8-4.5 8-9V6l-8-3Z"/><path d="m9 12 2 2 4-4"/></svg>Check &amp; repair
+            </button>
+            <button class="btn btn--ghost" type="button" data-action="close">Close</button>
+          </div>
+        </div>
+
+        <dl class="stats" data-stats></dl>
+        <div class="report" data-report hidden></div>
+
+        <div class="browser">
+          <div class="browser__bar">
+            <nav class="crumbs" aria-label="Folder" data-crumbs></nav>
+            <input type="search" placeholder="Filter…" aria-label="Filter files in this folder" data-filter>
+          </div>
+          <div class="files" role="list" data-files></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ create -->
+    <section class="panel" id="panel-create" role="tabpanel" aria-labelledby="tab-create" hidden>
+      <div class="drop drop--create" data-drop="create">
+        <span class="drop__icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span>
+        <b>Drop files and folders here</b>
+        <span class="muted">or
+          <label class="link"><input type="file" multiple hidden data-add-files>choose files</label> ·
+          <label class="link"><input type="file" webkitdirectory hidden data-add-folder>choose a folder</label>
+        </span>
+      </div>
+
+      <form class="create" data-create hidden>
+        <div class="create__list">
+          <div class="create__listhead">
+            <h2>To archive</h2>
+            <span class="muted" data-create-total></span>
+            <button class="btn btn--ghost btn--sm" type="button" data-clear>Clear</button>
+          </div>
+          <ul role="list" data-create-items></ul>
+        </div>
+
+        <div class="create__opts">
+          <label class="field">
+            <span>Archive name</span>
+            <span class="suffix"><input name="name" value="archive" required pattern="[^/\\]+" aria-label="Archive name"><span>.lode</span></span>
+          </label>
+          <label class="field">
+            <span>Password <small class="muted">(optional)</small></span>
+            <input type="password" name="password" autocomplete="new-password" placeholder="Leave empty for no encryption">
+          </label>
+          <label class="field" data-confirm hidden>
+            <span>Repeat the password</span>
+            <input type="password" name="password2" autocomplete="new-password">
+          </label>
+          <label class="check">
+            <input type="checkbox" name="recovery" checked>
+            <span><b>Recovery data</b><small class="muted">About 3% extra, so damage can be repaired later (recommended).</small></span>
+          </label>
+          <p class="error" data-create-error role="alert" hidden></p>
+          <button class="btn btn--primary btn--lg" type="submit">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 8v13H3V8M1 3h22v5H1zM10 12h4"/></svg>Create archive
+          </button>
+          <p class="muted small">There is no way to recover a forgotten password.</p>
+        </div>
+      </form>
+
+      <div class="done" data-done hidden></div>
+    </section>
+
+    <section class="about">
+      <div>
+        <h2>How it works</h2>
+        <p>Lode Web is <a href="https://github.com/narl3yyy-svg/lode" rel="noopener">Lode</a>'s own archive library compiled to WebAssembly. Your files are read into this tab's memory, processed there, and handed back to you as downloads. No server ever sees them, and closing the tab forgets everything.</p>
+      </div>
+      <div>
+        <h2>Good to know</h2>
+        <ul>
+          <li>Archives made here open in the Lode desktop app and command line, and the other way round.</li>
+          <li>Everything happens in memory, so very large archives need a computer with plenty of RAM.</li>
+          <li>Browsers have no Linux owners, permissions or extended attributes; for full system backups, use the <a href="https://github.com/narl3yyy-svg/lode" rel="noopener">desktop app</a>.</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span>Lode Web <span data-version></span> · free software under the GPL-3.0</span>
+    <span><a href="https://github.com/narl3yyy-svg/lodeweb" rel="noopener">Source</a> · <a href="https://github.com/narl3yyy-svg/lode" rel="noopener">Lode</a></span>
+  </footer>
+
+  <div class="busy" data-busy hidden>
+    <div class="busy__card" role="status" aria-live="polite">
+      <span class="spinner" aria-hidden="true"></span>
+      <b data-busy-text>Working…</b>
+      <small class="muted" data-busy-sub></small>
+    </div>
+  </div>
+  <div class="toast" data-toast role="status" aria-live="polite" hidden></div>
+</body>
+</html>

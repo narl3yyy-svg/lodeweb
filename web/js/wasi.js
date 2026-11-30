@@ -1,0 +1,387 @@
+// A small WASI (preview 1) host with an in-memory filesystem: just what Lode's
+// engine uses. Nothing here touches the network or the real disk; files live in
+// this worker's memory until the page is closed.
+
+const E = { SUCCESS: 0, BADF: 8, EXIST: 20, INVAL: 28, ISDIR: 31, NOENT: 44, NOSYS: 52, NOTDIR: 54, NOTEMPTY: 55 };
+const FT = { CHAR: 2, DIR: 3, FILE: 4, LINK: 7 };
+
+export class ProcExit extends Error {
+  constructor(code) {
+    super(`exit ${code}`);
+    this.code = code;
+  }
+}
+
+let inoCounter = 1;
+const now = () => BigInt(Date.now()) * 1_000_000n;
+
+class File {
+  constructor(data = new Uint8Array(0), mtime = now()) {
+    this.type = FT.FILE;
+    this.buf = data;
+    this.size = data.length;
+    this.mtime = mtime;
+    this.ino = inoCounter++;
+  }
+  reserve(n) {
+    if (n <= this.buf.length) return;
+    const next = new Uint8Array(Math.max(n, Math.min(this.buf.length * 2, this.buf.length + (256 << 20)), 4096));
+    next.set(this.buf.subarray(0, this.size));
+    this.buf = next;
+  }
+  bytes() {
+    return this.buf.subarray(0, this.size);
+  }
+}
+
+class Dir {
+  constructor(mtime = now()) {
+    this.type = FT.DIR;
+    this.children = new Map();
+    this.mtime = mtime;
+    this.ino = inoCounter++;
+  }
+}
+
+/** The filesystem: a tree of Dir and File nodes under "/". */
+export class MemFS {
+  constructor() {
+    this.root = new Dir();
+  }
+
+  static split(path) {
+    return path.split('/').filter((p) => p && p !== '.');
+  }
+
+  /** Resolve `parts` from `dir`. Returns { parent, name, node }. */
+  walk(dir, parts) {
+    let cur = dir;
+    const stack = [];
+    for (let i = 0; i < parts.length - 1; i++) {
+      const p = parts[i];
+      if (p === '..') {
+        cur = stack.pop() || this.root;
+        continue;
+      }
+      const next = cur.children.get(p);
+      if (!next) return { error: E.NOENT };
+      if (next.type !== FT.DIR) return { error: E.NOTDIR };
+      stack.push(cur);
+      cur = next;
+    }
+    const name = parts[parts.length - 1];
+    if (name === undefined) return { parent: null, name: '', node: dir };
+    if (name === '..') return { parent: null, name: '', node: stack.pop() || this.root };
+    return { parent: cur, name, node: cur.children.get(name) };
+  }
+
+  lookup(path) {
+    return this.walk(this.root, MemFS.split(path)).node;
+  }
+
+  mkdirp(path) {
+    let cur = this.root;
+    for (const p of MemFS.split(path)) {
+      let next = cur.children.get(p);
+      if (!next) cur.children.set(p, (next = new Dir()));
+      if (next.type !== FT.DIR) throw new Error(`${path}: not a directory`);
+      cur = next;
+    }
+    return cur;
+  }
+
+  writeFile(path, data, mtimeMs) {
+    const parts = MemFS.split(path);
+    const dir = this.mkdirp(parts.slice(0, -1).join('/'));
+    dir.children.set(parts[parts.length - 1], new File(data, mtimeMs ? BigInt(Math.round(mtimeMs)) * 1_000_000n : now()));
+  }
+
+  readFile(path) {
+    const n = this.lookup(path);
+    if (!n || n.type !== FT.FILE) throw new Error(`${path}: no such file`);
+    return n.bytes();
+  }
+
+  remove(path) {
+    const parts = MemFS.split(path);
+    if (!parts.length) {
+      this.root = new Dir();
+      return;
+    }
+    const { parent, name } = this.walk(this.root, parts);
+    parent?.children.delete(name);
+  }
+}
+
+/** Run a WASI command module once: `args` and `env` in, { code, stdout, stderr } out. */
+export function runWasi(module, fs, args, env = {}) {
+  let memory;
+  const view = () => new DataView(memory.buffer);
+  const u8 = () => new Uint8Array(memory.buffer);
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  const out = { stdout: [], stderr: [] };
+  const str = (ptr, len) => dec.decode(u8().subarray(ptr, ptr + len));
+
+  // fd table: 0-2 stdio, 3 the preopened root "/".
+  const fds = new Map([
+    [0, { kind: 'stdio' }],
+    [1, { kind: 'stdio', sink: out.stdout }],
+    [2, { kind: 'stdio', sink: out.stderr }],
+    [3, { kind: 'node', node: fs.root, pos: 0, preopen: '/' }],
+  ]);
+  let nextFd = 4;
+
+  const resolve = (dirfd, ptr, len) => {
+    const d = fds.get(dirfd);
+    if (!d || d.kind !== 'node' || d.node.type !== FT.DIR) return { error: E.BADF };
+    const path = str(ptr, len);
+    const base = path.startsWith('/') ? fs.root : d.node;
+    return fs.walk(base, MemFS.split(path));
+  };
+
+  const filestat = (buf, node) => {
+    const v = view();
+    v.setBigUint64(buf, 0n, true);
+    v.setBigUint64(buf + 8, BigInt(node.ino), true);
+    v.setUint8(buf + 16, node.type);
+    v.setBigUint64(buf + 24, 1n, true);
+    v.setBigUint64(buf + 32, BigInt(node.type === FT.FILE ? node.size : 0), true);
+    v.setBigUint64(buf + 40, node.mtime, true);
+    v.setBigUint64(buf + 48, node.mtime, true);
+    v.setBigUint64(buf + 56, node.mtime, true);
+  };
+
+  const iovs = (ptr, n) => {
+    const v = view();
+    const list = [];
+    for (let i = 0; i < n; i++) list.push([v.getUint32(ptr + i * 8, true), v.getUint32(ptr + i * 8 + 4, true)]);
+    return list;
+  };
+
+  const argBytes = args.map((a) => enc.encode(a + '\0'));
+  const envBytes = Object.entries(env).map(([k, v]) => enc.encode(`${k}=${v}\0`));
+  const putList = (list, ptrs, buf) => {
+    const v = view();
+    const m = u8();
+    for (const b of list) {
+      v.setUint32(ptrs, buf, true);
+      m.set(b, buf);
+      ptrs += 4;
+      buf += b.length;
+    }
+    return E.SUCCESS;
+  };
+  const sizes = (list, countPtr, sizePtr) => {
+    const v = view();
+    v.setUint32(countPtr, list.length, true);
+    v.setUint32(sizePtr, list.reduce((s, b) => s + b.length, 0), true);
+    return E.SUCCESS;
+  };
+
+  const wasi = {
+    args_sizes_get: (c, s) => sizes(argBytes, c, s),
+    args_get: (p, b) => putList(argBytes, p, b),
+    environ_sizes_get: (c, s) => sizes(envBytes, c, s),
+    environ_get: (p, b) => putList(envBytes, p, b),
+    clock_time_get: (_id, _precision, ptr) => {
+      view().setBigUint64(ptr, BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6)), true);
+      return E.SUCCESS;
+    },
+    random_get: (ptr, len) => {
+      for (let off = 0; off < len; off += 65536) crypto.getRandomValues(u8().subarray(ptr + off, ptr + Math.min(len, off + 65536)));
+      return E.SUCCESS;
+    },
+    proc_exit: (code) => {
+      throw new ProcExit(code);
+    },
+    sched_yield: () => E.SUCCESS,
+
+    fd_prestat_get: (fd, ptr) => {
+      const d = fds.get(fd);
+      if (!d?.preopen) return E.BADF;
+      const v = view();
+      v.setUint8(ptr, 0);
+      v.setUint32(ptr + 4, enc.encode(d.preopen).length, true);
+      return E.SUCCESS;
+    },
+    fd_prestat_dir_name: (fd, ptr, len) => {
+      const d = fds.get(fd);
+      if (!d?.preopen) return E.BADF;
+      u8().set(enc.encode(d.preopen).subarray(0, len), ptr);
+      return E.SUCCESS;
+    },
+    fd_fdstat_get: (fd, ptr) => {
+      const d = fds.get(fd);
+      if (!d) return E.BADF;
+      const v = view();
+      v.setUint8(ptr, d.kind === 'stdio' ? FT.CHAR : d.node.type);
+      v.setUint16(ptr + 2, d.append ? 1 : 0, true);
+      v.setBigUint64(ptr + 8, 0xffffffffn, true);
+      v.setBigUint64(ptr + 16, 0xffffffffn, true);
+      return E.SUCCESS;
+    },
+    fd_filestat_get: (fd, ptr) => {
+      const d = fds.get(fd);
+      if (!d) return E.BADF;
+      if (d.kind === 'stdio') {
+        view().setUint8(ptr + 16, FT.CHAR);
+        return E.SUCCESS;
+      }
+      filestat(ptr, d.node);
+      return E.SUCCESS;
+    },
+    fd_filestat_set_size: (fd, size) => {
+      const d = fds.get(fd);
+      if (d?.node?.type !== FT.FILE) return E.BADF;
+      const n = Number(size);
+      d.node.reserve(n);
+      if (n > d.node.size) d.node.buf.fill(0, d.node.size, n);
+      d.node.size = n;
+      return E.SUCCESS;
+    },
+    fd_close: (fd) => (fds.delete(fd) ? E.SUCCESS : E.BADF),
+    fd_sync: () => E.SUCCESS,
+
+    fd_seek: (fd, offset, whence, ptr) => {
+      const d = fds.get(fd);
+      if (!d || d.kind !== 'node') return E.BADF;
+      const base = whence === 0 ? 0 : whence === 1 ? d.pos : d.node.size ?? 0;
+      const pos = base + Number(offset);
+      if (pos < 0) return E.INVAL;
+      d.pos = pos;
+      view().setBigUint64(ptr, BigInt(pos), true);
+      return E.SUCCESS;
+    },
+    fd_read: (fd, iov, n, nread) => {
+      const d = fds.get(fd);
+      if (!d) return E.BADF;
+      if (d.kind === 'stdio') {
+        view().setUint32(nread, 0, true);
+        return E.SUCCESS;
+      }
+      if (d.node.type !== FT.FILE) return E.ISDIR;
+      let total = 0;
+      const m = u8();
+      for (const [buf, len] of iovs(iov, n)) {
+        const take = Math.max(0, Math.min(len, d.node.size - d.pos));
+        m.set(d.node.buf.subarray(d.pos, d.pos + take), buf);
+        d.pos += take;
+        total += take;
+        if (take < len) break;
+      }
+      view().setUint32(nread, total, true);
+      return E.SUCCESS;
+    },
+    fd_write: (fd, iov, n, nwritten) => {
+      const d = fds.get(fd);
+      if (!d) return E.BADF;
+      let total = 0;
+      for (const [buf, len] of iovs(iov, n)) {
+        const data = u8().subarray(buf, buf + len);
+        if (d.kind === 'stdio') {
+          d.sink?.push(data.slice());
+        } else {
+          const f = d.node;
+          if (f.type !== FT.FILE) return E.ISDIR;
+          if (d.append) d.pos = f.size;
+          f.reserve(d.pos + len);
+          if (d.pos > f.size) f.buf.fill(0, f.size, d.pos);
+          f.buf.set(data, d.pos);
+          d.pos += len;
+          f.size = Math.max(f.size, d.pos);
+          f.mtime = now();
+        }
+        total += len;
+      }
+      view().setUint32(nwritten, total, true);
+      return E.SUCCESS;
+    },
+    fd_readdir: (fd, buf, bufLen, cookie, usedPtr) => {
+      const d = fds.get(fd);
+      if (d?.node?.type !== FT.DIR) return E.NOTDIR;
+      const entries = [['.', d.node], ['..', d.node], ...d.node.children];
+      let used = 0;
+      const m = u8();
+      const v = view();
+      for (let i = Number(cookie); i < entries.length && used < bufLen; i++) {
+        const [name, node] = entries[i];
+        const nb = enc.encode(name);
+        const head = new DataView(new ArrayBuffer(24));
+        head.setBigUint64(0, BigInt(i + 1), true);
+        head.setBigUint64(8, BigInt(node.ino), true);
+        head.setUint32(16, nb.length, true);
+        head.setUint8(20, node.type);
+        const rec = new Uint8Array(24 + nb.length);
+        rec.set(new Uint8Array(head.buffer), 0);
+        rec.set(nb, 24);
+        const fit = Math.min(rec.length, bufLen - used);
+        m.set(rec.subarray(0, fit), buf + used);
+        used += fit;
+      }
+      v.setUint32(usedPtr, used, true);
+      return E.SUCCESS;
+    },
+
+    path_open: (dirfd, _dirflags, ptr, len, oflags, _rb, _ri, fdflags, fdOut) => {
+      const r = resolve(dirfd, ptr, len);
+      if (r.error) return r.error;
+      let node = r.node;
+      const CREAT = 1, DIRECTORY = 2, EXCL = 4, TRUNC = 8;
+      if (node && oflags & EXCL && oflags & CREAT) return E.EXIST;
+      if (!node) {
+        if (!(oflags & CREAT) || !r.parent) return E.NOENT;
+        node = new File();
+        r.parent.children.set(r.name, node);
+      }
+      if (oflags & DIRECTORY && node.type !== FT.DIR) return E.NOTDIR;
+      if (oflags & TRUNC && node.type === FT.FILE) node.size = 0;
+      const fd = nextFd++;
+      fds.set(fd, { kind: 'node', node, pos: 0, append: !!(fdflags & 1) });
+      view().setUint32(fdOut, fd, true);
+      return E.SUCCESS;
+    },
+    path_filestat_get: (dirfd, _flags, ptr, len, buf) => {
+      const r = resolve(dirfd, ptr, len);
+      if (r.error) return r.error;
+      if (!r.node) return E.NOENT;
+      filestat(buf, r.node);
+      return E.SUCCESS;
+    },
+    path_readlink: () => E.INVAL, // no symlinks in the browser's filesystem
+    path_rename: (ofd, optr, olen, nfd, nptr, nlen) => {
+      const a = resolve(ofd, optr, olen);
+      const b = resolve(nfd, nptr, nlen);
+      if (a.error || b.error) return a.error || b.error;
+      if (!a.node || !a.parent || !b.parent) return E.NOENT;
+      if (b.node?.type === FT.DIR && b.node.children.size) return E.NOTEMPTY;
+      a.parent.children.delete(a.name);
+      b.parent.children.set(b.name, a.node);
+      return E.SUCCESS;
+    },
+    path_unlink_file: (dirfd, ptr, len) => {
+      const r = resolve(dirfd, ptr, len);
+      if (r.error) return r.error;
+      if (!r.node) return E.NOENT;
+      if (r.node.type === FT.DIR) return E.ISDIR;
+      r.parent.children.delete(r.name);
+      return E.SUCCESS;
+    },
+  };
+
+  const instance = new WebAssembly.Instance(module, {
+    wasi_snapshot_preview1: new Proxy(wasi, {
+      get: (t, k) => t[k] || (() => E.NOSYS),
+    }),
+  });
+  memory = instance.exports.memory;
+  let code = 0;
+  try {
+    instance.exports._start();
+  } catch (e) {
+    if (e instanceof ProcExit) code = e.code;
+    else throw e;
+  }
+  const join = (chunks) => dec.decode(chunks.length === 1 ? chunks[0] : new Uint8Array(chunks.flatMap((c) => [...c])));
+  return { code, stdout: join(out.stdout), stderr: join(out.stderr) };
+}
