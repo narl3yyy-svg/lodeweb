@@ -1,6 +1,6 @@
 // Offline support: keeps a copy of Lode Web so it opens without a connection.
 // Files you open or create are never cached or sent anywhere.
-const CACHE = 'lodeweb-0.6.1-1';
+const CACHE = 'lodeweb-0.6.1-2';
 const SHELL = [
   './', 'index.html', 'css/app.css', 'js/app.js', 'js/engine.js', 'js/wasi.js',
   'lode.wasm', 'lode.json', 'icon.svg', 'icon-192.png', 'icon-512.png', 'manifest.webmanifest',
