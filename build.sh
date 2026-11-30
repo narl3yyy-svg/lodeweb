@@ -10,7 +10,7 @@
 set -eu
 cd "$(dirname "$0")"
 
-LODE_REF="${LODE_REF:-v0.6.0}"
+LODE_REF="${LODE_REF:-v0.6.1}"
 LODE_REPO="https://github.com/narl3yyy-svg/lode.git"
 
 rm -rf build/lode
