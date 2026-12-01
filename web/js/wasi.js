@@ -1,8 +1,14 @@
 // A small WASI (preview 1) host with an in-memory filesystem: just what Lode's
 // engine uses. Nothing here touches the network or the real disk; files live in
 // this worker's memory until the page is closed.
+//
+// The same host serves both engines. The single-core engine calls it directly
+// (runWasi). In the multi-core engine every thread runs in its own Worker and
+// sends its calls here (engine.js), so the files stay in one place; its memory
+// is then a SharedArrayBuffer, which TextDecoder and getRandomValues refuse, so
+// those go through copies.
 
-const E = { SUCCESS: 0, BADF: 8, EXIST: 20, INVAL: 28, ISDIR: 31, NOENT: 44, NOSYS: 52, NOTDIR: 54, NOTEMPTY: 55 };
+export const E = { SUCCESS: 0, BADF: 8, EXIST: 20, INVAL: 28, ISDIR: 31, NOENT: 44, NOSYS: 52, NOTDIR: 54, NOTEMPTY: 55 };
 const FT = { CHAR: 2, DIR: 3, FILE: 4, LINK: 7 };
 
 export class ProcExit extends Error {
@@ -113,15 +119,36 @@ export class MemFS {
   }
 }
 
-/** Run a WASI command module once: `args` and `env` in, { code, stdout, stderr } out. */
-export function runWasi(module, fs, args, env = {}) {
+/** The current time in nanoseconds, written at `ptr`. */
+export function clockInto(memory, ptr) {
+  new DataView(memory.buffer).setBigUint64(ptr, BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6)), true);
+  return E.SUCCESS;
+}
+
+/** `len` cryptographically random bytes at `ptr` (through a copy: memory may be shared). */
+export function randomInto(memory, ptr, len) {
+  for (let off = 0; off < len; off += 65536) {
+    const part = crypto.getRandomValues(new Uint8Array(Math.min(65536, len - off)));
+    new Uint8Array(memory.buffer).set(part, ptr + off);
+  }
+  return E.SUCCESS;
+}
+
+/** Calls the module makes that this host does not offer answer "not supported". */
+export const withNosys = (wasi) => new Proxy(wasi, { get: (t, k) => t[k] || (() => E.NOSYS) });
+
+/**
+ * The WASI calls for one run of the engine: `args` and `env` in; stdout and
+ * stderr collected. Call setMemory with the module's memory before it runs.
+ */
+export function createHost(fs, args, env = {}) {
   let memory;
   const view = () => new DataView(memory.buffer);
   const u8 = () => new Uint8Array(memory.buffer);
   const enc = new TextEncoder();
   const dec = new TextDecoder();
   const out = { stdout: [], stderr: [] };
-  const str = (ptr, len) => dec.decode(u8().subarray(ptr, ptr + len));
+  const str = (ptr, len) => dec.decode(u8().slice(ptr, ptr + len));
 
   // fd table: 0-2 stdio, 3 the preopened root "/".
   const fds = new Map([
@@ -159,6 +186,30 @@ export function runWasi(module, fs, args, env = {}) {
     return list;
   };
 
+  // Copy file bytes from `pos` into the iovecs; returns how many were copied.
+  const readAt = (f, pos, iov, n) => {
+    let total = 0;
+    const m = u8();
+    for (const [buf, len] of iovs(iov, n)) {
+      const take = Math.max(0, Math.min(len, f.size - pos));
+      m.set(f.buf.subarray(pos, pos + take), buf);
+      pos += take;
+      total += take;
+      if (take < len) break;
+    }
+    return total;
+  };
+  // Write `data` at `pos` (a gap is zero-filled); returns the position after it.
+  const writeAt = (f, pos, data) => {
+    f.reserve(pos + data.length);
+    if (pos > f.size) f.buf.fill(0, f.size, pos);
+    f.buf.set(data, pos);
+    pos += data.length;
+    f.size = Math.max(f.size, pos);
+    f.mtime = now();
+    return pos;
+  };
+
   const argBytes = args.map((a) => enc.encode(a + '\0'));
   const envBytes = Object.entries(env).map(([k, v]) => enc.encode(`${k}=${v}\0`));
   const putList = (list, ptrs, buf) => {
@@ -184,14 +235,8 @@ export function runWasi(module, fs, args, env = {}) {
     args_get: (p, b) => putList(argBytes, p, b),
     environ_sizes_get: (c, s) => sizes(envBytes, c, s),
     environ_get: (p, b) => putList(envBytes, p, b),
-    clock_time_get: (_id, _precision, ptr) => {
-      view().setBigUint64(ptr, BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e6)), true);
-      return E.SUCCESS;
-    },
-    random_get: (ptr, len) => {
-      for (let off = 0; off < len; off += 65536) crypto.getRandomValues(u8().subarray(ptr + off, ptr + Math.min(len, off + 65536)));
-      return E.SUCCESS;
-    },
+    clock_time_get: (_id, _precision, ptr) => clockInto(memory, ptr),
+    random_get: (ptr, len) => randomInto(memory, ptr, len),
     proc_exit: (code) => {
       throw new ProcExit(code);
     },
@@ -261,16 +306,25 @@ export function runWasi(module, fs, args, env = {}) {
         return E.SUCCESS;
       }
       if (d.node.type !== FT.FILE) return E.ISDIR;
-      let total = 0;
-      const m = u8();
-      for (const [buf, len] of iovs(iov, n)) {
-        const take = Math.max(0, Math.min(len, d.node.size - d.pos));
-        m.set(d.node.buf.subarray(d.pos, d.pos + take), buf);
-        d.pos += take;
-        total += take;
-        if (take < len) break;
-      }
+      const total = readAt(d.node, d.pos, iov, n);
+      d.pos += total;
       view().setUint32(nread, total, true);
+      return E.SUCCESS;
+    },
+    fd_pread: (fd, iov, n, offset, nread) => {
+      const d = fds.get(fd);
+      if (d?.kind !== 'node') return E.BADF;
+      if (d.node.type !== FT.FILE) return E.ISDIR;
+      view().setUint32(nread, readAt(d.node, Number(offset), iov, n), true);
+      return E.SUCCESS;
+    },
+    fd_pwrite: (fd, iov, n, offset, nwritten) => {
+      const d = fds.get(fd);
+      if (d?.kind !== 'node') return E.BADF;
+      if (d.node.type !== FT.FILE) return E.ISDIR;
+      let pos = Number(offset);
+      for (const [buf, len] of iovs(iov, n)) pos = writeAt(d.node, pos, u8().subarray(buf, buf + len));
+      view().setUint32(nwritten, pos - Number(offset), true);
       return E.SUCCESS;
     },
     fd_write: (fd, iov, n, nwritten) => {
@@ -282,15 +336,9 @@ export function runWasi(module, fs, args, env = {}) {
         if (d.kind === 'stdio') {
           d.sink?.push(data.slice());
         } else {
-          const f = d.node;
-          if (f.type !== FT.FILE) return E.ISDIR;
-          if (d.append) d.pos = f.size;
-          f.reserve(d.pos + len);
-          if (d.pos > f.size) f.buf.fill(0, f.size, d.pos);
-          f.buf.set(data, d.pos);
-          d.pos += len;
-          f.size = Math.max(f.size, d.pos);
-          f.mtime = now();
+          if (d.node.type !== FT.FILE) return E.ISDIR;
+          if (d.append) d.pos = d.node.size;
+          d.pos = writeAt(d.node, d.pos, data);
         }
         total += len;
       }
@@ -369,12 +417,19 @@ export function runWasi(module, fs, args, env = {}) {
     },
   };
 
-  const instance = new WebAssembly.Instance(module, {
-    wasi_snapshot_preview1: new Proxy(wasi, {
-      get: (t, k) => t[k] || (() => E.NOSYS),
-    }),
-  });
-  memory = instance.exports.memory;
+  const join = (chunks) => dec.decode(chunks.length === 1 ? chunks[0] : new Uint8Array(chunks.flatMap((c) => [...c])));
+  return {
+    wasi,
+    setMemory: (m) => (memory = m),
+    output: () => ({ stdout: join(out.stdout), stderr: join(out.stderr) }),
+  };
+}
+
+/** Run the single-core engine once: `args` and `env` in, { code, stdout, stderr } out. */
+export function runWasi(module, fs, args, env = {}) {
+  const host = createHost(fs, args, env);
+  const instance = new WebAssembly.Instance(module, { wasi_snapshot_preview1: withNosys(host.wasi) });
+  host.setMemory(instance.exports.memory);
   let code = 0;
   try {
     instance.exports._start();
@@ -382,6 +437,5 @@ export function runWasi(module, fs, args, env = {}) {
     if (e instanceof ProcExit) code = e.code;
     else throw e;
   }
-  const join = (chunks) => dec.decode(chunks.length === 1 ? chunks[0] : new Uint8Array(chunks.flatMap((c) => [...c])));
-  return { code, stdout: join(out.stdout), stderr: join(out.stderr) };
+  return { code, ...host.output() };
 }

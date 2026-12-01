@@ -49,11 +49,12 @@ pub mod unix {
 
     pub mod fs {
         use std::fs::{DirBuilder, File, FileType, Metadata, OpenOptions};
-        use std::io::{self, Read, Seek, SeekFrom, Write};
+        use std::io;
+        use std::os::fd::AsRawFd;
         use std::time::UNIX_EPOCH;
 
-        /// Positional reads and writes. Lode Web runs single-threaded, so a
-        /// seek, the I/O and a seek back is equivalent to pread/pwrite.
+        /// Positional reads and writes: WASI's fd_pread and fd_pwrite, which
+        /// leave the handle's position alone, so threads can share a file.
         pub trait FileExt {
             fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;
             fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<usize>;
@@ -85,23 +86,43 @@ pub mod unix {
             }
         }
 
+        #[repr(C)]
+        struct Iovec {
+            buf: *const u8,
+            len: usize,
+        }
+
+        #[link(wasm_import_module = "wasi_snapshot_preview1")]
+        extern "C" {
+            #[link_name = "fd_pread"]
+            fn wasi_fd_pread(fd: u32, iovs: *const Iovec, n: usize, offset: u64, done: *mut usize) -> u16;
+            #[link_name = "fd_pwrite"]
+            fn wasi_fd_pwrite(fd: u32, iovs: *const Iovec, n: usize, offset: u64, done: *mut usize) -> u16;
+        }
+
+        fn errno(e: u16) -> io::Error {
+            io::Error::from_raw_os_error(i32::from(e))
+        }
+
         impl FileExt for File {
             fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-                let mut f = self;
-                let pos = f.stream_position()?;
-                f.seek(SeekFrom::Start(offset))?;
-                let r = f.read(buf);
-                f.seek(SeekFrom::Start(pos))?;
-                r
+                let iov = Iovec { buf: buf.as_mut_ptr(), len: buf.len() };
+                let mut done = 0;
+                // SAFETY: one iovec describing `buf`, which outlives the call.
+                match unsafe { wasi_fd_pread(self.as_raw_fd() as u32, &iov, 1, offset, &mut done) } {
+                    0 => Ok(done),
+                    e => Err(errno(e)),
+                }
             }
 
             fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
-                let mut f = self;
-                let pos = f.stream_position()?;
-                f.seek(SeekFrom::Start(offset))?;
-                let r = f.write(buf);
-                f.seek(SeekFrom::Start(pos))?;
-                r
+                let iov = Iovec { buf: buf.as_ptr(), len: buf.len() };
+                let mut done = 0;
+                // SAFETY: one iovec describing `buf`, which outlives the call.
+                match unsafe { wasi_fd_pwrite(self.as_raw_fd() as u32, &iov, 1, offset, &mut done) } {
+                    0 => Ok(done),
+                    e => Err(errno(e)),
+                }
             }
         }
 

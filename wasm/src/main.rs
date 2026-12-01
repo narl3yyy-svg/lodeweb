@@ -215,7 +215,13 @@ fn check(path: &str, repair: bool) -> Res {
 }
 
 fn make(out: &str, inputs: &[String]) -> Res {
-    let mut opts = WriteOptions { threads: 1, ..WriteOptions::default() };
+    // Threads: as many as the page allows (LODE_THREADS, read by the library;
+    // always one in the single-core engine). LODE_MEMORY is the page's memory
+    // budget for this run, which also caps how many blocks are compressed at once.
+    let mut opts = WriteOptions { threads: 0, ..WriteOptions::default() };
+    if let Some(m) = std::env::var("LODE_MEMORY").ok().and_then(|m| m.parse().ok()) {
+        opts.memory_limit = m;
+    }
     opts.scan.xattrs = false;
     if let Some(p) = password() {
         opts.passwords.push(p);

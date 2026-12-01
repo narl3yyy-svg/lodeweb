@@ -1,15 +1,19 @@
 // Lode Web: the page. All archive work happens in the engine worker (engine.js).
 
+import { hostThreads } from './threads.js';
+
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 
 /* ---------------------------------------------------------------- engine */
 const worker = new Worker(new URL('./engine.js', import.meta.url), { type: 'module' });
+const threads = hostThreads(worker);
 let seq = 0;
 const pending = new Map();
-worker.onmessage = ({ data: { id, result } }) => {
-  pending.get(id)?.(result);
-  pending.delete(id);
+worker.onmessage = ({ data }) => {
+  if (threads(data)) return;
+  pending.get(data.id)?.(data.result);
+  pending.delete(data.id);
 };
 const call = (op, args = {}, transfer = []) =>
   new Promise((resolve) => {
@@ -465,9 +469,18 @@ $('[data-done]').addEventListener('click', (e) => {
 });
 
 /* ---------------------------------------------------------------- start */
-fetch('lode.json')
-  .then((r) => r.json())
-  .then((v) => ($('[data-version]').textContent = `(Lode ${v.lode.replace(/^v/, '')})`))
+// The engine picks how many cores to use from this device (?threads=N overrides, for testing).
+const engine = call('ready', { host: true, threads: Number(new URLSearchParams(location.search).get('threads')) || 0 });
+Promise.all([fetch('lode.json').then((r) => r.json()), engine])
+  .then(([v, e]) => {
+    const el = $('[data-version]');
+    el.textContent = `(Lode ${v.lode.replace(/^v/, '')} · ${e.threads > 1 ? `${e.threads} cores` : '1 core'})`;
+    el.title =
+      e.threads > 1
+        ? `Lode Web is using ${e.threads} of this device's cores.`
+        : e.isolated
+          ? 'Lode Web is using one core, to leave this device room for everything else.'
+          : 'This browser runs Lode Web on one core.';
+  })
   .catch(() => {});
-call('ready');
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});

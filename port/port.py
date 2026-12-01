@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make a copy of Lode's core library build for WebAssembly (wasm32-wasip1).
+"""Make a copy of Lode's core library build for WebAssembly (WASI).
 
     python3 port/port.py <path to lode checkout>
 
@@ -14,10 +14,14 @@ What changes, and why:
     (port/sys_wasi.rs). On Linux the original sys.rs is still used.
   * File handles   -> WASI cannot duplicate one; the writer's copy of its
     temporary file is reopened at the same position instead.
-  * threads        -> a browser tab has none. par::join runs its halves in
-    turn, Argon2 fills its lanes in turn, and the archive writer's worker and
-    writer "threads" run when they are joined, with queues big enough to hold
-    every block until then. On Linux all of this is unchanged.
+  * threads        -> two engines are built. The multi-core one
+    (wasm32-wasip1-threads, built with --cfg lodeweb_threads) uses real
+    threads, each in its own Web Worker, as many as the page allows
+    (LODE_THREADS). The single-core one
+    (wasm32-wasip1) has none: par::join runs its halves in turn, Argon2 fills
+    its lanes in turn, and the archive writer's worker and writer "threads"
+    run when they are joined, with queues big enough to hold every block
+    until then. On Linux all of this is unchanged.
 """
 
 import pathlib
@@ -68,6 +72,16 @@ def main():
         "        return (a(), b());\n"
         "    }\n",
     )
+    edit(
+        par,
+        "pub fn threads() -> usize {\n    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)\n}\n",
+        "pub fn threads() -> usize {\n"
+        '    #[cfg(target_os = "wasi")]\n'
+        "    return wasi_threads();\n"
+        '    #[cfg(not(target_os = "wasi"))]\n'
+        "    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)\n"
+        "}\n",
+    )
     par.write_text(par.read_text() + (PORT / "par_wasi.rs").read_text())
 
     edit(src / "crypto" / "argon2.rs", "            if lanes == 1 {\n                fill_segment(&mem, &params, pass, 0, slice);\n",
@@ -78,6 +92,11 @@ def main():
 
     w = src / "writer.rs"
     edit(w, "use std::thread::JoinHandle;\n", "use crate::par::JoinHandle;\n")
+    edit(
+        w,
+        "let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);",
+        "let cpus = crate::par::threads();",
+    )
     edit(w, "std::thread::spawn(move ||", "crate::par::spawn(move ||", count=2)
     edit(w, "sync_channel::<Job>(nworkers)", "sync_channel::<Job>(crate::par::queue(nworkers))")
     edit(w, "sync_channel::<WriteMsg>(nworkers)", "sync_channel::<WriteMsg>(crate::par::queue(nworkers))")
@@ -92,7 +111,7 @@ def main():
         "file.write_all(&header_bytes)?;\n            let sink: Box<dyn Write + Send> = Box::new(BufWriter::with_capacity(8 << 20, file.try_clone()?));",
         "file.write_all(&header_bytes)?;\n            let sink: Box<dyn Write + Send> = Box::new(BufWriter::with_capacity(8 << 20, crate::compat::dup(&file, tmp.path())?));",
     )
-    print("port.py: lode-core ported for wasm32-wasip1")
+    print("port.py: lode-core ported for WebAssembly (WASI)")
 
 
 if __name__ == "__main__":
