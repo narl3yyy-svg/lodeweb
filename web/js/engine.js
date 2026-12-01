@@ -97,6 +97,8 @@ function runThreaded(module, memory, args, env) {
     const busy = new Set();
     let nextTid = 1;
     let ended = false;
+    // This worker is free while the threads work, so it reads their progress on a timer.
+    const timer = setInterval(() => sendProgress({ ...host.progress(), multi: true }), 250);
 
     const start = (tid, arg, main = false) => {
       const w = idle.pop() || threadWorker();
@@ -112,6 +114,7 @@ function runThreaded(module, memory, args, env) {
       if (ended) return;
       ended = true;
       current = null;
+      clearInterval(timer);
       // Threads still running when the program ends were stopped by it (an error).
       for (const w of busy) stopWorker(w);
       while (idle.length > plan.threads + 1) stopWorker(idle.pop());
@@ -157,6 +160,9 @@ function runThreaded(module, memory, args, env) {
     start(0, 0, true);
   });
 }
+
+/** Progress of the run in hand, for the page's progress bar. */
+const sendProgress = (progress) => self.postMessage({ progress });
 
 /* ---------------------------------------------------------------- calls */
 
@@ -204,7 +210,7 @@ const ops = {
         plan.threads = 1;
       }
     }
-    res ??= runWasi(await singleEngine(), fs, argv, env);
+    res ??= runWasi(await singleEngine(), fs, argv, env, sendProgress);
     const { code, stdout, stderr } = res;
     const line = stdout.trim().split('\n').pop() || '';
     try {

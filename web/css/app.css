@@ -109,6 +109,9 @@ svg[viewBox="0 0 24 24"] { width: 1.15em; height: 1.15em; flex: none; fill: none
 @media (max-width: 560px) { .local span { display: none; } }
 
 main { flex: 1; padding-bottom: 48px; }
+.notice { margin-top: 24px; padding: 18px 20px; border-radius: 16px; background: var(--surface); border: 1px solid var(--gold); max-width: 760px; display: grid; gap: 10px; }
+.notice h2 { font-size: 1.1rem; }
+.notice ul { display: grid; gap: 8px; padding-left: 1.2em; }
 .intro { padding-block: clamp(24px, 6vw, 56px) 28px; max-width: 760px; }
 .intro h1 { font-size: clamp(2rem, 5.4vw, 3.2rem); font-weight: 760; letter-spacing: -0.035em; }
 .lead { margin-top: 16px; font-size: clamp(1.02rem, 1.6vw, 1.15rem); color: var(--text-2); max-width: 62ch; }
@@ -263,6 +266,14 @@ button.file__name:hover { color: var(--teal); }
 /* ---------------------------------------------------------------- busy + toast */
 .busy { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; padding: 16px; background: rgb(4 8 18 / 0.55); backdrop-filter: blur(6px); }
 .busy__card { display: grid; justify-items: center; gap: 10px; padding: 28px 36px; border-radius: 20px; background: var(--surface); border: 1px solid var(--line-2); box-shadow: var(--shadow); text-align: center; max-width: 380px; }
+.busy__card:has(.meter:not([hidden])) { width: min(380px, 100%); }
+.meter { display: grid; gap: 6px; width: 100%; margin-top: 4px; }
+.meter__track { height: 10px; border-radius: 99px; background: var(--line-2); overflow: hidden; }
+.meter__track span { display: block; height: 100%; width: 0; border-radius: inherit; background: linear-gradient(90deg, var(--teal), var(--gold)); transition: width 0.3s ease; }
+.meter__track.is-waiting span { width: 35% !important; animation: meter-wait 1.4s ease-in-out infinite; }
+@keyframes meter-wait { from { translate: -100% 0; } to { translate: 290% 0; } }
+.meter__step { font-weight: 600; font-size: 0.9rem; }
+.meter__detail { font-variant-numeric: tabular-nums; font-size: 0.85rem; }
 .spinner { width: 38px; height: 38px; border-radius: 50%; border: 3px solid var(--line-2); border-top-color: var(--teal); border-right-color: var(--gold); animation: spin 0.9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .toast { position: fixed; left: 50%; bottom: 24px; z-index: 60; translate: -50% 0; max-width: calc(100% - 32px); padding: 12px 18px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--line-2); box-shadow: var(--shadow); font-size: 0.92rem; }

@@ -48,3 +48,9 @@ impl<T> JoinHandle<T> {
 pub fn spawn<F: FnOnce() -> T + Send + 'static, T: Send + 'static>(f: F) -> JoinHandle<T> {
     JoinHandle(Box::new(f))
 }
+
+/// Bytes of file data waiting to be compressed: added when the archive writer
+/// queues a block, removed when a worker has compressed it. Lode Web's page
+/// subtracts this from the bytes read to show how far compression has got
+/// (reading runs ahead of it by up to one block per worker).
+pub static PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

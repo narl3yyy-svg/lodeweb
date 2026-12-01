@@ -1,1 +1,1 @@
-{"lode":"v0.6.2","sha256":"20994c26b2fe49cd129c47fe3db4944a1d94ab3400026300b34679149afb66f9","bytes":550174,"threads":{"file":"lode-mt.wasm","sha256":"1385ee2cf11693f279baacf147b8cefce748691177ee5814ea6053ad8429a088","bytes":611462,"memory":[17,65536]}}
+{"lode":"v0.6.2","sha256":"e1e1538bc2ec73be1ebe823ddf6c49bb900ceba0343ea31618edbad4a6ca8211","bytes":552051,"threads":{"file":"lode-mt.wasm","sha256":"3a8531f8edc7594478db6d245b51f1ea16de362cb74cf02f60f114ad8ac4c7be","bytes":613287,"memory":[17,65536]}}

@@ -29,6 +29,17 @@
   </header>
 
   <main>
+    <section class="notice" data-no-wasm role="alert" hidden>
+      <h2>This browser has WebAssembly turned off</h2>
+      <p>Lode Web is Lode's own code compiled to WebAssembly, so it cannot run without it. Browsers usually switch it off as part of a security setting. You can allow it for this site only:</p>
+      <ul>
+        <li><b>iPhone or iPad (Lockdown Mode):</b> in Safari, tap the <b>aA</b> button, then <b>Website Settings</b>, and turn off <b>Lockdown Mode</b> for this site.</li>
+        <li><b>Chrome or Edge on Android:</b> tap the icon beside the address, then <b>Permissions</b> or <b>Site settings</b>, and allow the <b>JavaScript optimizer</b>.</li>
+        <li><b>Edge on a computer (Enhanced security):</b> click the icon beside the address and turn off <b>Enhanced security for this site</b>.</li>
+      </ul>
+      <p class="muted">Then reload this page.</p>
+    </section>
+
     <section class="intro" data-intro>
       <h1>Your <span class="gold">Lode</span> archives, in any browser.</h1>
       <p class="lead">Open a <code>.lode</code> archive to browse it, download files, check it and repair it, or make a new one, with or without a password. It's the same Lode code as the desktop app, compiled to run inside this page.</p>
@@ -175,6 +186,11 @@
       <span class="spinner" aria-hidden="true"></span>
       <b data-busy-text>Working…</b>
       <small class="muted" data-busy-sub></small>
+      <div class="meter" data-meter hidden>
+        <div class="meter__track" role="progressbar" aria-label="Progress" aria-valuemin="0" aria-valuemax="100" data-meter-bar><span></span></div>
+        <small class="meter__step" data-meter-step></small>
+        <small class="muted meter__detail" data-meter-detail></small>
+      </div>
     </div>
   </div>
   <div class="toast" data-toast role="status" aria-live="polite" hidden></div>

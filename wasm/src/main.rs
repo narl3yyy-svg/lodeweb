@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 use lode::catalog::{Entry, Kind};
 use lode::crypto::Credential;
 use lode::reader::Archive;
-use lode::writer::{create, Output, WriteOptions};
+use lode::writer::{create, Output, Progress, Stage, WriteOptions};
+use std::sync::Arc;
 use lode::zeroize::Zeroizing;
 
 fn main() {
@@ -57,6 +58,31 @@ fn password() -> Option<Zeroizing<Vec<u8>>> {
 fn open(path: &str) -> Result<Archive, String> {
     let creds: Vec<Credential> = password().into_iter().map(Credential::Password).collect();
     Archive::open(Path::new(path), &creds).map_err(|e| e.to_string())
+}
+
+/* --------------------------------------------------------------- progress */
+
+/// Tell the page where Lode's progress counters are, so it can read them
+/// straight out of this program's memory while the work runs (Lode Web's host
+/// takes this line off stderr). The fields are atomics that Lode updates as it
+/// goes; the page only reads them.
+fn announce(p: &Progress) {
+    use std::mem::offset_of;
+    // One write, so the host sees the whole line at once.
+    let line = format!(
+        "\u{1}progress {{\"addr\":{},\"total_files\":{},\"total_bytes\":{},\"files_done\":{},\"bytes_read\":{},\"bytes_written\":{},\"stage\":{},\"stage_done\":{},\"stage_total\":{},\"pending\":{}}}",
+        p as *const Progress as usize,
+        offset_of!(Progress, total_files),
+        offset_of!(Progress, total_bytes),
+        offset_of!(Progress, files_done),
+        offset_of!(Progress, bytes_read),
+        offset_of!(Progress, bytes_written),
+        offset_of!(Progress, stage),
+        offset_of!(Progress, stage_done),
+        offset_of!(Progress, stage_total),
+        &lode::par::PENDING as *const _ as usize,
+    );
+    let _ = io::stderr().write_all(format!("{line}\n").as_bytes());
 }
 
 /* --------------------------------------------------------------- JSON */
@@ -181,7 +207,10 @@ fn cat(a: &Archive, path: &str, out: &str) -> Res {
 }
 
 fn verify(a: &Archive) -> Res {
-    let r = lode::verify::verify(a, None).map_err(|e| e.to_string())?;
+    let p = Progress::default();
+    p.set_stage(Stage::Checking, a.file_len());
+    announce(&p);
+    let r = lode::verify::verify(a, Some(&p.stage_done)).map_err(|e| e.to_string())?;
     let problems: Vec<String> = r.problems.iter().map(|p| s(p)).collect();
     Ok(format!(
         "{{\"ok\":{},\"records\":{},\"blocks\":{},\"bytes\":{},\"entries\":{},\"problems\":[{}]}}",
@@ -232,6 +261,9 @@ fn make(out: &str, inputs: &[String]) -> Res {
     if let Ok(r) = std::env::var("LODE_RECOVERY") {
         opts.recovery_ppm = r.parse().map_err(|_| "bad recovery value".to_string())?;
     }
+    let progress = Arc::new(Progress::default());
+    announce(&progress);
+    opts.progress = Some(Arc::clone(&progress));
     let inputs: Vec<PathBuf> = inputs.iter().map(PathBuf::from).collect();
     let sum = create(Output::Path { path: PathBuf::from(out), overwrite: true }, None, &inputs, &opts).map_err(|e| e.to_string())?;
     let warnings: Vec<String> = sum.warnings.iter().map(|w| s(w)).collect();

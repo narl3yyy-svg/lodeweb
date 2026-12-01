@@ -10,8 +10,15 @@ const worker = new Worker(new URL('./engine.js', import.meta.url), { type: 'modu
 const threads = hostThreads(worker);
 let seq = 0;
 const pending = new Map();
+let onProgress = null; // the busy box's progress bar, while a job runs
 worker.onmessage = ({ data }) => {
   if (threads(data)) return;
+  if (data.progress) return onProgress?.(data.progress);
+  if (/WebAssembly is not defined/.test(data.result?.error || '')) {
+    const n = $('[data-no-wasm]');
+    n.hidden = false;
+    n.scrollIntoView({ block: 'start' });
+  }
   pending.get(data.id)?.(data.result);
   pending.delete(data.id);
 };
@@ -42,22 +49,102 @@ const ICON = {
   warn: '<svg viewBox="0 0 24 24"><path d="M12 3 2 20h20Z"/><path d="M12 10v4m0 3v.01"/></svg>',
 };
 
-const busy = { el: $('[data-busy]'), text: $('[data-busy-text]'), sub: $('[data-busy-sub]') };
-// Show the busy box while `fn` runs. Anything it throws comes back as { error }, so the
+const busy = {
+  el: $('[data-busy]'),
+  text: $('[data-busy-text]'),
+  sub: $('[data-busy-sub]'),
+  spinner: $('.busy .spinner'),
+  meter: $('[data-meter]'),
+  bar: $('[data-meter-bar]'),
+  step: $('[data-meter-step]'),
+  detail: $('[data-meter-detail]'),
+};
+
+/* What the engine's progress reports mean for each kind of job. A track turns a
+   report into { step, done, total } (done null: under way, length unknown), or
+   null while there is nothing to show yet. */
+const tracks = {
+  create: (encrypt) => (p) => {
+    if (p.stage === undefined) return null;
+    if (p.stage === 2) return { step: 'Adding recovery data', done: p.stage_done, total: p.stage_total };
+    if (p.stage === 3) return { step: 'Saving the archive', done: null };
+    if (p.stage === 4) return tracks.verify(p);
+    if (!p.total_bytes) return { step: 'Looking through your files', done: null };
+    // How far compression has got: bytes read, less those still waiting to be compressed.
+    // (The one-core engine reads everything first, then compresses block by block.)
+    const step = `Compressing${encrypt ? ' and encrypting' : ''}${p.multi ? '' : ' on one core'}`;
+    return { step, done: Math.max(0, p.bytes_read - (p.pending || 0)), total: p.total_bytes };
+  },
+  verify: (p) => (p.stage_total ? { step: 'Checking every byte', done: p.stage_done, total: p.stage_total } : null),
+  // Unpacking a file or packing a .zip: bytes written out of about `total`.
+  written: (step, total) => (p) => (total > 0 ? { step, done: Math.min(p.written, total), total } : null),
+};
+
+const fmtLeft = (s) => {
+  if (s < 10) return 'a few seconds left';
+  if (s < 60) return `about ${Math.round(s / 5) * 5} s left`;
+  if (s < 3600) return `about ${Math.round(s / 60)} min left`;
+  return `about ${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min left`;
+};
+
+/** Show `m` ({ step, done, total }) in the busy box; `since` keeps the rate per step. */
+function showProgress(m, since) {
+  if (!m) return;
+  busy.meter.hidden = false;
+  busy.spinner.hidden = true;
+  busy.step.textContent = m.step;
+  const now = performance.now();
+  if (since.step !== m.step) Object.assign(since, { step: m.step, t: now, done: m.done ?? 0, max: 0 });
+  // Never move backwards (a block can be counted as read, then as queued).
+  if (m.done !== null) m.done = since.max = Math.max(since.max, m.done);
+  if (m.done === null || !(m.total > 0)) {
+    busy.bar.classList.add('is-waiting');
+    busy.bar.removeAttribute('aria-valuenow');
+    busy.detail.textContent = '';
+    return;
+  }
+  const pct = Math.min(100, (m.done / m.total) * 100);
+  busy.bar.classList.remove('is-waiting');
+  busy.bar.firstElementChild.style.width = `${pct}%`;
+  busy.bar.setAttribute('aria-valuenow', String(Math.floor(pct)));
+  let detail = `${Math.floor(pct)}% · ${fmtBytes(m.done)} of ${fmtBytes(m.total)}`;
+  // Lode works in blocks of up to 16 MB, one per core, so progress comes in steps; only
+  // estimate the time once a fair share of the work is done.
+  const secs = (now - since.t) / 1000;
+  const gained = m.done - since.done;
+  if (secs >= 2 && gained >= Math.min(m.total - since.done, Math.max(m.total * 0.05, 32 << 20)) && gained > 0) {
+    const rate = gained / secs; // bytes per second in this step
+    detail += ` · ${fmtBytes(rate)}/s · ${fmtLeft((m.total - m.done) / rate)}`;
+  } else if (secs >= 2) detail += ' · working out the time left…';
+  busy.detail.textContent = detail;
+}
+
+// Show the busy box while `fn` runs, with a progress bar when `track` (see tracks)
+// can read the engine's progress. Anything `fn` throws comes back as { error }, so the
 // caller reports it instead of the box just disappearing.
-async function working(text, sub, fn) {
+async function working(text, sub, fn, track = null) {
   busy.text.textContent = text;
   busy.sub.textContent = sub || '';
+  busy.meter.hidden = true;
+  busy.spinner.hidden = false;
+  busy.bar.firstElementChild.style.width = '0';
   busy.el.hidden = false;
+  const since = {};
+  onProgress = track ? (p) => showProgress(track(p), since) : null;
   await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 30)));
   try {
     return await fn();
   } catch (e) {
     return { error: e?.message || String(e) };
   } finally {
+    onProgress = null;
     busy.el.hidden = true;
   }
 }
+
+/** About how many bytes the files under `prefix` ('' for all) unpack to. */
+const sizeUnder = (prefix) =>
+  state.entries.filter((e) => e.k === 'file' && (!prefix || e.p === prefix || e.p.startsWith(`${prefix}/`))).reduce((n, e) => n + e.s, 0);
 
 let toastTimer;
 function toast(msg) {
@@ -271,19 +358,19 @@ view.archive.addEventListener('click', async (e) => {
   }
   if (t.dataset.get) {
     const p = t.dataset.get;
-    const r = await working('Extracting…', p, () => run(['cat', A, p, '/out/file'], env()));
+    const r = await working('Extracting…', p, () => run(['cat', A, p, '/out/file'], env()), tracks.written('Unpacking', sizeUnder(p)));
     if (r.error) return toast(r.error);
     return save('/out/file', p.split('/').pop());
   }
   if (t.dataset.zipdir) {
     const p = t.dataset.zipdir;
-    const r = await working('Packing folder…', p, () => run(['zip', A, '/out/folder.zip', p], env()));
+    const r = await working('Packing folder…', p, () => run(['zip', A, '/out/folder.zip', p], env()), tracks.written('Unpacking into a .zip', sizeUnder(p)));
     if (r.error) return toast(r.error);
     return save('/out/folder.zip', `${p.split('/').pop()}.zip`);
   }
   switch (t.dataset.action) {
     case 'zip': {
-      const r = await working('Packing every file…', 'into one .zip download', () => run(['zip', A, '/out/all.zip'], env()));
+      const r = await working('Packing every file…', 'into one .zip download', () => run(['zip', A, '/out/all.zip'], env()), tracks.written('Unpacking into a .zip', sizeUnder('')));
       if (r.error) return toast(r.error);
       return save('/out/all.zip', state.name.replace(/\.lode$/i, '') + '.zip');
     }
@@ -316,7 +403,7 @@ async function checkArchive() {
     const rec = await run(['check', A]);
     const ver = await run(['verify', A], env());
     return { rec, ver };
-  });
+  }, tracks.verify);
   const { rec = res, ver = res } = res;
   if (rec.error && ver.error) return report('bad', 'This archive could not be checked.', [rec.error, ver.error]);
   if (!rec.error && !rec.clean) {
@@ -338,7 +425,7 @@ async function checkArchive() {
 async function repairArchive() {
   const rec = await working('Repairing…', 'Rebuilding the damaged parts from the recovery data', () => run(['repair', A]));
   if (rec.error) return report('bad', 'Repair failed.', [rec.error]);
-  const ver = await working('Checking the repaired archive…', '', () => run(['verify', A], env()));
+  const ver = await working('Checking the repaired archive…', '', () => run(['verify', A], env()), tracks.verify);
   if (ver.error || !ver.ok) return report('bad', 'Repaired, but problems remain.', ver.error ? [ver.error] : ver.problems);
   report('ok', `Repaired ${rec.repaired} part(s). The archive is whole again.`, ['Save the repaired copy and use it in place of the damaged one.'],
     '<button class="btn btn--primary" type="button" data-action="save-repaired">Save repaired archive</button>');
@@ -446,7 +533,7 @@ createForm.addEventListener('submit', async (e) => {
     const r = await run(['create', '/out/new.lode', ...[...items.keys()].map((k) => `/in/${k}`)], env);
     await call('rm', { path: '/in' });
     return r;
-  });
+  }, tracks.create(!!f.password.value));
   if (res.error) {
     err.textContent = `Could not create the archive: ${res.error}`;
     err.hidden = false;
@@ -472,8 +559,12 @@ $('[data-done]').addEventListener('click', (e) => {
 });
 
 /* ---------------------------------------------------------------- start */
+// Some security settings turn WebAssembly off (iPhone Lockdown Mode, Android's
+// JavaScript optimizer setting, Edge's enhanced security); say so up front.
+const noWasm = typeof WebAssembly !== 'object';
+if (noWasm) $('[data-no-wasm]').hidden = false;
 // The engine picks how many cores to use from this device (?threads=N overrides, for testing).
-const engine = call('ready', { host: true, threads: Number(new URLSearchParams(location.search).get('threads')) || 0 });
+const engine = noWasm ? Promise.reject(new Error('no WebAssembly')) : call('ready', { host: true, threads: Number(new URLSearchParams(location.search).get('threads')) || 0 });
 Promise.all([fetch('lode.json').then((r) => r.json()), engine])
   .then(([v, e]) => {
     const el = $('[data-version]');

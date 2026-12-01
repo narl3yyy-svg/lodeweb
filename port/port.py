@@ -98,6 +98,22 @@ def main():
         "let cpus = crate::par::threads();",
     )
     edit(w, "std::thread::spawn(move ||", "crate::par::spawn(move ||", count=2)
+    # Progress for the page: bytes queued for compression (crate::par::PENDING).
+    edit(
+        w,
+        "            self.send(Job::Data { seq: b.seq, class, raw: b.raw, chunks: b.chunks })?;\n",
+        "            crate::par::PENDING.fetch_add(b.raw.len() as u64, std::sync::atomic::Ordering::Relaxed);\n"
+        "            self.send(Job::Data { seq: b.seq, class, raw: b.raw, chunks: b.chunks })?;\n",
+    )
+    edit(
+        w,
+        "                let raw_len = raw.len() as u64;\n                drop(raw);\n",
+        "                let raw_len = raw.len() as u64;\n"
+        "                crate::par::PENDING.fetch_sub(raw_len, std::sync::atomic::Ordering::Relaxed);\n"
+        "                // A call into the host: the single-core engine reports progress then.\n"
+        "                let _ = std::time::SystemTime::now();\n"
+        "                drop(raw);\n",
+    )
     edit(w, "sync_channel::<Job>(nworkers)", "sync_channel::<Job>(crate::par::queue(nworkers))")
     edit(w, "sync_channel::<WriteMsg>(nworkers)", "sync_channel::<WriteMsg>(crate::par::queue(nworkers))")
     edit(

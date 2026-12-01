@@ -307,6 +307,33 @@ export function createHost(fs, args, env = {}) {
     return pos + data.length;
   };
 
+  // Progress. The engine announces where Lode's counters are in its memory with a
+  // "\x01progress {json}" line on stderr; `written` counts bytes written to files
+  // (for work Lode itself does not count, like unpacking one file).
+  let layout = null;
+  let written = 0;
+  const progressAt = (data) => {
+    const line = dec.decode(data.slice());
+    if (!line.startsWith('\x01progress ')) return false;
+    try {
+      layout = JSON.parse(line.slice(10));
+    } catch {
+      return false;
+    }
+    return true;
+  };
+  const progress = () => {
+    const p = { written };
+    if (layout && memory) {
+      const v = view();
+      const at = (k) => Number(v.getBigUint64(layout.addr + layout[k], true));
+      for (const k of ['total_files', 'total_bytes', 'files_done', 'bytes_read', 'bytes_written', 'stage_done', 'stage_total']) p[k] = at(k);
+      p.stage = v.getUint8(layout.addr + layout.stage);
+      if (layout.pending) p.pending = Number(v.getBigUint64(layout.pending, true));
+    }
+    return p;
+  };
+
   const argBytes = args.map((a) => enc.encode(a + '\0'));
   const envBytes = Object.entries(env).map(([k, v]) => enc.encode(`${k}=${v}\0`));
   const putList = (list, ptrs, buf) => {
@@ -418,6 +445,7 @@ export function createHost(fs, args, env = {}) {
       if (d.node.type !== FT.FILE) return E.ISDIR;
       let pos = Number(offset);
       for (const [buf, len] of iovs(iov, n)) pos = writeAt(d.node, pos, u8().subarray(buf, buf + len));
+      written += pos - Number(offset);
       view().setUint32(nwritten, pos - Number(offset), true);
       return E.SUCCESS;
     },
@@ -428,11 +456,13 @@ export function createHost(fs, args, env = {}) {
       for (const [buf, len] of iovs(iov, n)) {
         const data = u8().subarray(buf, buf + len);
         if (d.kind === 'stdio') {
-          d.sink?.push(data.slice());
+          // The engine's progress announcement is for the host, not the output.
+          if (!(fd === 2 && data[0] === 1 && progressAt(data))) d.sink?.push(data.slice());
         } else {
           if (d.node.type !== FT.FILE) return E.ISDIR;
           if (d.append) d.pos = d.node.size;
           d.pos = writeAt(d.node, d.pos, data);
+          written += len;
         }
         total += len;
       }
@@ -515,14 +545,30 @@ export function createHost(fs, args, env = {}) {
   return {
     wasi,
     setMemory: (m) => (memory = m),
+    progress,
     output: () => ({ stdout: join(out.stdout), stderr: join(out.stderr) }),
   };
 }
 
-/** Run the single-core engine once: `args` and `env` in, { code, stdout, stderr } out. */
-export function runWasi(module, fs, args, env = {}) {
+/**
+ * Run the single-core engine once: `args` and `env` in, { code, stdout, stderr } out.
+ * The engine runs on this thread, so `onProgress` is called from its calls into the
+ * host, at most every `every` ms.
+ */
+export function runWasi(module, fs, args, env = {}, onProgress = null, every = 250) {
   const host = createHost(fs, args, env);
-  const instance = new WebAssembly.Instance(module, { wasi_snapshot_preview1: withNosys(host.wasi) });
+  let last = performance.now();
+  const tick = () => {
+    const t = performance.now();
+    if (t - last >= every) {
+      last = t;
+      onProgress(host.progress());
+    }
+  };
+  const calls = onProgress
+    ? Object.fromEntries(Object.entries(host.wasi).map(([k, f]) => [k, (...a) => (tick(), f(...a))]))
+    : host.wasi;
+  const instance = new WebAssembly.Instance(module, { wasi_snapshot_preview1: withNosys(calls) });
   host.setMemory(instance.exports.memory);
   let code = 0;
   try {
