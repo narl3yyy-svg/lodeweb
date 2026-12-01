@@ -21,22 +21,120 @@ export class ProcExit extends Error {
 let inoCounter = 1;
 const now = () => BigInt(Date.now()) * 1_000_000n;
 
+// File contents. Big files must not need one huge buffer (browsers refuse to
+// make those, and doubling one to grow it needs twice the memory), so a file
+// is a list of 16 MiB pieces. A file the visitor picked starts as their Blob
+// and is read from it piece by piece when Lode asks (FileReaderSync: this runs
+// in a worker), so a 4 GB input is never copied into memory. Pieces that are
+// written to are copied out first; unwritten space reads as zeros.
+const PIECE = 1 << 24;
+const WINDOW = 4 << 20; // read-ahead from the visitor's file
+
 class File {
   constructor(data = new Uint8Array(0), mtime = now()) {
     this.type = FT.FILE;
-    this.buf = data;
-    this.size = data.length;
     this.mtime = mtime;
     this.ino = inoCounter++;
+    this.pieces = [];
+    if (data instanceof Blob) {
+      this.blob = data;
+      this.blobEnd = data.size; // bytes of the Blob still part of the file
+      this.size = data.size;
+    } else {
+      this.blob = null;
+      this.blobEnd = 0;
+      this.size = 0;
+      this.write(0, data);
+    }
   }
-  reserve(n) {
-    if (n <= this.buf.length) return;
-    const next = new Uint8Array(Math.max(n, Math.min(this.buf.length * 2, this.buf.length + (256 << 20)), 4096));
-    next.set(this.buf.subarray(0, this.size));
-    this.buf = next;
+
+  /** Bytes [a, b) of the Blob, through a small read-ahead window. */
+  fromBlob(a, b) {
+    const w = this.window;
+    if (!w || a < w.start || b > w.start + w.data.length) {
+      const end = Math.min(this.blobEnd, Math.max(b, a + WINDOW));
+      const data = new Uint8Array(new FileReaderSync().readAsArrayBuffer(this.blob.slice(a, end)));
+      if (data.length !== end - a) throw new Error('could not read the file (was it changed or removed?)');
+      this.window = { start: a, data };
+      return data.subarray(0, b - a);
+    }
+    return w.data.subarray(a - w.start, b - w.start);
   }
-  bytes() {
-    return this.buf.subarray(0, this.size);
+
+  /** Piece `i` to write to, copied from the Blob if it covered it. */
+  piece(i) {
+    let p = this.pieces[i];
+    if (!p) {
+      p = this.pieces[i] = new Uint8Array(PIECE);
+      const a = i * PIECE;
+      if (a < this.blobEnd) {
+        const b = Math.min(this.blobEnd, a + PIECE);
+        p.set(new Uint8Array(new FileReaderSync().readAsArrayBuffer(this.blob.slice(a, b))));
+      }
+    }
+    return p;
+  }
+
+  /** Copy bytes from `pos` into `dst`; returns how many (fewer at the end). */
+  read(pos, dst) {
+    const n = Math.max(0, Math.min(dst.length, this.size - pos));
+    for (let done = 0; done < n; ) {
+      const at = pos + done;
+      const i = Math.floor(at / PIECE);
+      const off = at - i * PIECE;
+      const len = Math.min(n - done, PIECE - off);
+      const part = dst.subarray(done, done + len);
+      const p = this.pieces[i];
+      if (p) part.set(p.subarray(off, off + len));
+      else if (at < this.blobEnd) {
+        const b = Math.min(at + len, this.blobEnd);
+        part.set(this.fromBlob(at, b));
+        part.fill(0, b - at);
+      } else part.fill(0);
+      done += len;
+    }
+    return n;
+  }
+
+  /** Write `src` at `pos` (a gap reads as zeros). */
+  write(pos, src) {
+    for (let done = 0; done < src.length; ) {
+      const at = pos + done;
+      const i = Math.floor(at / PIECE);
+      const off = at - i * PIECE;
+      const len = Math.min(src.length - done, PIECE - off);
+      this.piece(i).set(src.subarray(done, done + len), off);
+      done += len;
+    }
+    this.size = Math.max(this.size, pos + src.length);
+  }
+
+  /** Set the length; bytes past it are dropped, so growing again adds zeros. */
+  truncate(n) {
+    if (n < this.size) {
+      const i = Math.floor(n / PIECE);
+      this.pieces[i]?.fill(0, n - i * PIECE);
+      this.pieces.length = Math.min(this.pieces.length, i + 1);
+      this.blobEnd = Math.min(this.blobEnd, n);
+      this.window = null;
+    }
+    this.size = n;
+  }
+
+  /** The contents as a Blob, for a download (the browser may keep it on disk). */
+  toBlob() {
+    const parts = [];
+    for (let a = 0; a < this.size; a += PIECE) {
+      const len = Math.min(PIECE, this.size - a);
+      const p = this.pieces[a / PIECE];
+      if (p) parts.push(len === PIECE ? p : p.slice(0, len));
+      else if (a < this.blobEnd) {
+        const b = Math.min(a + len, this.blobEnd);
+        parts.push(this.blob.slice(a, b));
+        if (b < a + len) parts.push(new Uint8Array(a + len - b));
+      } else parts.push(new Uint8Array(len));
+    }
+    return new Blob(parts);
   }
 }
 
@@ -96,16 +194,18 @@ export class MemFS {
     return cur;
   }
 
+  /** `data`: a Uint8Array, or a Blob (a file the visitor picked), read when needed. */
   writeFile(path, data, mtimeMs) {
     const parts = MemFS.split(path);
     const dir = this.mkdirp(parts.slice(0, -1).join('/'));
     dir.children.set(parts[parts.length - 1], new File(data, mtimeMs ? BigInt(Math.round(mtimeMs)) * 1_000_000n : now()));
   }
 
+  /** The file's contents as a Blob. */
   readFile(path) {
     const n = this.lookup(path);
     if (!n || n.type !== FT.FILE) throw new Error(`${path}: no such file`);
-    return n.bytes();
+    return n.toBlob();
   }
 
   remove(path) {
@@ -189,10 +289,11 @@ export function createHost(fs, args, env = {}) {
   // Copy file bytes from `pos` into the iovecs; returns how many were copied.
   const readAt = (f, pos, iov, n) => {
     let total = 0;
-    const m = u8();
     for (const [buf, len] of iovs(iov, n)) {
-      const take = Math.max(0, Math.min(len, f.size - pos));
-      m.set(f.buf.subarray(pos, pos + take), buf);
+      // Shared memory (multi-core engine) cannot be the target of every copy, so read via a buffer.
+      const tmp = new Uint8Array(Math.min(len, Math.max(0, f.size - pos)));
+      const take = f.read(pos, tmp);
+      u8().set(tmp, buf);
       pos += take;
       total += take;
       if (take < len) break;
@@ -201,13 +302,9 @@ export function createHost(fs, args, env = {}) {
   };
   // Write `data` at `pos` (a gap is zero-filled); returns the position after it.
   const writeAt = (f, pos, data) => {
-    f.reserve(pos + data.length);
-    if (pos > f.size) f.buf.fill(0, f.size, pos);
-    f.buf.set(data, pos);
-    pos += data.length;
-    f.size = Math.max(f.size, pos);
+    f.write(pos, data);
     f.mtime = now();
-    return pos;
+    return pos + data.length;
   };
 
   const argBytes = args.map((a) => enc.encode(a + '\0'));
@@ -279,10 +376,7 @@ export function createHost(fs, args, env = {}) {
     fd_filestat_set_size: (fd, size) => {
       const d = fds.get(fd);
       if (d?.node?.type !== FT.FILE) return E.BADF;
-      const n = Number(size);
-      d.node.reserve(n);
-      if (n > d.node.size) d.node.buf.fill(0, d.node.size, n);
-      d.node.size = n;
+      d.node.truncate(Number(size));
       return E.SUCCESS;
     },
     fd_close: (fd) => (fds.delete(fd) ? E.SUCCESS : E.BADF),
@@ -383,7 +477,7 @@ export function createHost(fs, args, env = {}) {
         r.parent.children.set(r.name, node);
       }
       if (oflags & DIRECTORY && node.type !== FT.DIR) return E.NOTDIR;
-      if (oflags & TRUNC && node.type === FT.FILE) node.size = 0;
+      if (oflags & TRUNC && node.type === FT.FILE) node.truncate(0);
       const fd = nextFd++;
       fds.set(fd, { kind: 'node', node, pos: 0, append: !!(fdflags & 1) });
       view().setUint32(fdOut, fd, true);

@@ -40,7 +40,9 @@ Lode Web open in the Lode desktop app and command line, and the other way round.
 
 ## Good to know
 
-* Everything happens in memory, so very large archives need a computer with plenty of RAM.
+* Your files are read from your disk as Lode needs them, but the archive Lode Web makes (or a
+  file it unpacks) is held in the tab's memory until you save it, so archives of many
+  gigabytes need a computer with plenty of RAM.
 * Browsers have no Linux owners, permissions or extended attributes. Lode Web keeps file
   contents, names, folders and dates; for full system backups use the
   [Lode desktop app](https://github.com/narl3yyy-svg/lode#install).

@@ -176,13 +176,13 @@ const ops = {
     current?.failed(w, message || 'a thread could not start');
     return null;
   },
+  // `data`: a File or Blob (read from as needed), or an ArrayBuffer.
   put({ path, data, mtime }) {
-    fs.writeFile(path, new Uint8Array(data), mtime);
+    fs.writeFile(path, data instanceof Blob ? data : new Uint8Array(data), mtime);
     return { ok: true };
   },
   get({ path }) {
-    const bytes = fs.readFile(path).slice();
-    return { result: { data: bytes.buffer }, transfer: [bytes.buffer] };
+    return { blob: fs.readFile(path) };
   },
   rm({ path }) {
     fs.remove(path);

@@ -43,6 +43,8 @@ const ICON = {
 };
 
 const busy = { el: $('[data-busy]'), text: $('[data-busy-text]'), sub: $('[data-busy-sub]') };
+// Show the busy box while `fn` runs. Anything it throws comes back as { error }, so the
+// caller reports it instead of the box just disappearing.
 async function working(text, sub, fn) {
   busy.text.textContent = text;
   busy.sub.textContent = sub || '';
@@ -50,6 +52,8 @@ async function working(text, sub, fn) {
   await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 30)));
   try {
     return await fn();
+  } catch (e) {
+    return { error: e?.message || String(e) };
   } finally {
     busy.el.hidden = true;
   }
@@ -67,7 +71,7 @@ function toast(msg) {
 async function save(path, name) {
   const r = await call('get', { path });
   if (r.error) return toast(r.error);
-  const url = URL.createObjectURL(new Blob([r.data]));
+  const url = URL.createObjectURL(r.blob);
   const a = Object.assign(document.createElement('a'), { href: url, download: name });
   document.body.append(a);
   a.click();
@@ -142,8 +146,8 @@ async function openFile(file) {
   state.password = '';
   state.cwd = '';
   view.report.hidden = true;
-  const data = await working('Reading archive…', file.name, () => file.arrayBuffer());
-  await call('put', { path: A, data }, [data]);
+  // The engine reads the archive straight from the file as it needs it.
+  await call('put', { path: A, data: file, mtime: file.lastModified });
   await load();
 }
 
@@ -313,7 +317,7 @@ async function checkArchive() {
     const ver = await run(['verify', A], env());
     return { rec, ver };
   });
-  const { rec, ver } = res;
+  const { rec = res, ver = res } = res;
   if (rec.error && ver.error) return report('bad', 'This archive could not be checked.', [rec.error, ver.error]);
   if (!rec.error && !rec.clean) {
     const lines = [`${rec.badData + rec.badParity} damaged part(s) found by the recovery data.`];
@@ -391,9 +395,10 @@ dropZone($('[data-drop="create"]'), async (dt) => {
   const entries = [...dt.items].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
   const out = [];
   if (entries.length) {
-    await working('Reading your files…', '', async () => {
+    const r = await working('Reading your files…', '', async () => {
       for (const en of entries) await readEntry(en, '', out);
     });
+    if (r?.error) toast(`Some files could not be read: ${r.error}`);
   } else {
     for (const f of dt.files) out.push({ path: f.name, file: f });
   }
@@ -434,10 +439,8 @@ createForm.addEventListener('submit', async (e) => {
   const all = [...items.values()].flatMap((it) => it.files);
   const res = await working('Creating your archive…', `${all.length.toLocaleString()} files: deduplicating, compressing${f.password.value ? ', encrypting' : ''}`, async () => {
     await call('rm', { path: '/in' });
-    for (const { path, file } of all) {
-      const data = await file.arrayBuffer();
-      await call('put', { path: `/in/${path}`, data, mtime: file.lastModified }, [data]);
-    }
+    // The files themselves go to the engine, which reads them as it needs them.
+    for (const { path, file } of all) await call('put', { path: `/in/${path}`, data: file, mtime: file.lastModified });
     const env = { LODE_RECOVERY: f.recovery.checked ? '30000' : '0' };
     if (f.password.value) env.LODE_PASSWORD = f.password.value;
     const r = await run(['create', '/out/new.lode', ...[...items.keys()].map((k) => `/in/${k}`)], env);
