@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "lode-core"
-version = "0.6.1"
+version = "0.6.2"
 
 [[package]]
 name = "lodeweb"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "lode-core",
 ]
