@@ -142,6 +142,15 @@ async function working(text, sub, fn, track = null) {
   }
 }
 
+/** The browser's and Lode's error messages, put plainly where they are cryptic. */
+function plainError(msg) {
+  if (/could not be found|NotFoundError/i.test(msg))
+    return 'the file could not be read. It may have been moved, renamed or deleted since you chose it (or it is a folder, not a file).';
+  if (/could not be read|NotReadableError|permission problems/i.test(msg))
+    return 'the file could not be read. It may have changed since you chose it: choose it again.';
+  return msg.replace(/^engine: (Failed to execute '\w+' on '\w+': )?/, '');
+}
+
 /** About how many bytes the files under `prefix` ('' for all) unpack to. */
 const sizeUnder = (prefix) =>
   state.entries.filter((e) => e.k === 'file' && (!prefix || e.p === prefix || e.p.startsWith(`${prefix}/`))).reduce((n, e) => n + e.s, 0);
@@ -251,7 +260,9 @@ async function load() {
     view.drop.hidden = false;
     view.unlock.hidden = true;
     view.archive.hidden = true;
-    return toast(`Could not open ${state.name}: ${res.error}`);
+    if (/not a Lode archive/.test(res.error))
+      return toast(`${state.name} is not a Lode archive. To pack it into one, use Create an archive.`);
+    return toast(`Could not open ${state.name}: ${plainError(res.error)}`);
   }
   state.info = res.info;
   state.entries = res.list.entries;
@@ -431,7 +442,19 @@ async function repairArchive() {
     '<button class="btn btn--primary" type="button" data-action="save-repaired">Save repaired archive</button>');
 }
 
-dropZone(view.drop, (dt) => openFile(dt.files[0]));
+dropZone(view.drop, async (dt) => {
+  const entries = droppedEntries(dt);
+  const files = [...dt.files];
+  // A folder cannot be opened, but it can be packed: take it to Create an archive.
+  const folder = entries.find((en) => en.isDirectory);
+  if (folder) {
+    showTab('create');
+    addFiles(await readDropped(entries, files));
+    $('#panel-create').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return toast(`${folder.name} is a folder, so it has been added to a new archive. Choose Create archive when you are ready.`);
+  }
+  openFile(files.find((f) => /\.lode$/i.test(f.name)) || files[0]);
+});
 $('[data-open-input]').addEventListener('change', (e) => openFile(e.target.files[0]));
 
 /* ================================================================ create */
@@ -478,19 +501,23 @@ function renderItems() {
   if (items.size === 1 && (name.value === 'archive' || !name.dataset.touched)) name.value = [...items.keys()][0].replace(/\.[^.]+$/, '') || 'archive';
 }
 
-dropZone($('[data-drop="create"]'), async (dt) => {
-  const entries = [...dt.items].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
+/** Everything dropped, folders included, as [{ path, file }] (call while the drop event runs). */
+function droppedEntries(dt) {
+  return [...dt.items].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
+}
+async function readDropped(entries, files) {
   const out = [];
   if (entries.length) {
     const r = await working('Reading your files…', '', async () => {
       for (const en of entries) await readEntry(en, '', out);
     });
-    if (r?.error) toast(`Some files could not be read: ${r.error}`);
+    if (r?.error) toast(`Some files could not be read: ${plainError(r.error)}`);
   } else {
-    for (const f of dt.files) out.push({ path: f.name, file: f });
+    for (const f of files) out.push({ path: f.name, file: f });
   }
-  addFiles(out);
-});
+  return out;
+}
+dropZone($('[data-drop="create"]'), async (dt) => addFiles(await readDropped(droppedEntries(dt), [...dt.files])));
 $('[data-add-files]').addEventListener('change', (e) => {
   addFiles([...e.target.files].map((f) => ({ path: f.name, file: f })));
   e.target.value = '';
@@ -535,7 +562,7 @@ createForm.addEventListener('submit', async (e) => {
     return r;
   }, tracks.create(!!f.password.value));
   if (res.error) {
-    err.textContent = `Could not create the archive: ${res.error}`;
+    err.textContent = `Could not create the archive: ${plainError(res.error)}`;
     err.hidden = false;
     return;
   }
