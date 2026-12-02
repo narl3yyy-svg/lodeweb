@@ -164,17 +164,30 @@ function toast(msg) {
   toastTimer = setTimeout(() => (t.hidden = true), 4200);
 }
 
-async function save(path, name) {
-  const r = await call('get', { path });
-  if (r.error) return toast(r.error);
-  const url = URL.createObjectURL(r.blob);
+/** Hand a file to the browser's download (it never leaves this device). */
+function download(blob, name) {
+  const url = URL.createObjectURL(blob);
   const a = Object.assign(document.createElement('a'), { href: url, download: name });
   document.body.append(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
-  call('rm', { path });
 }
+
+async function save(path, name) {
+  const r = await call('get', { path });
+  if (r.error) {
+    toast(r.error);
+    return null;
+  }
+  download(r.blob, name);
+  call('rm', { path });
+  return r.blob;
+}
+
+// The archive just made, kept in this tab's memory so it can be downloaded again
+// (browsers sometimes block a download that starts on its own after a long wait).
+let made = null;
 
 /* ---------------------------------------------------------------- theme */
 const root = document.documentElement;
@@ -488,6 +501,7 @@ function addFiles(list) {
 function renderItems() {
   createForm.hidden = items.size === 0;
   $('[data-done]').hidden = true;
+  made = null; // the finished panel is gone, so let its archive go too
   const total = [...items.values()].reduce((s, it) => s + it.files.reduce((t, f) => t + f.file.size, 0), 0);
   const count = [...items.values()].reduce((s, it) => s + it.files.length, 0);
   $('[data-create-total]').textContent = `${count.toLocaleString()} file${count === 1 ? '' : 's'} · ${fmtBytes(total)}`;
@@ -566,13 +580,14 @@ createForm.addEventListener('submit', async (e) => {
     err.hidden = false;
     return;
   }
-  await save('/out/new.lode', name);
+  const blob = await save('/out/new.lode', name);
+  made = blob ? { blob, name } : null;
   const done = $('[data-done]');
   const saved = res.input ? Math.max(0, Math.round((1 - res.archive / res.input) * 100)) : 0;
-  done.innerHTML = `${ICON.ok}<div><h2>${esc(name)} is ready</h2><p class="muted">Your download has started.${f.password.value ? ' Keep the password safe: there is no way to recover it.' : ''}</p>
+  done.innerHTML = `${ICON.ok}<div><h2>${esc(name)} is ready</h2><p class="muted">Your download has started. If no download appeared, use <b>Download again</b>.${f.password.value ? ' Keep the password safe: there is no way to recover it.' : ''}</p>
     <dl><div><dt>Files</dt><dd>${res.files.toLocaleString()}</dd></div><div><dt>Original</dt><dd>${fmtBytes(res.input)}</dd></div><div><dt>Archive</dt><dd>${fmtBytes(res.archive)}</dd></div><div><dt>Saved</dt><dd>${saved}%</dd></div>${res.dedup ? `<div><dt>Duplicates</dt><dd>${fmtBytes(res.dedup)}</dd></div>` : ''}</dl>
     ${res.warnings.length ? `<ul class="muted small">${res.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
-    <div class="row"><button class="btn" type="button" data-new>Make another</button></div></div>`;
+    <div class="row">${made ? `<button class="btn btn--primary" type="button" data-again>${ICON.dl}Download again</button>` : ''}<button class="btn" type="button" data-new>Make another</button></div></div>`;
   done.hidden = false;
   createForm.hidden = true;
   f.password.value = f.password2.value = '';
@@ -580,7 +595,12 @@ createForm.addEventListener('submit', async (e) => {
   done.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 });
 $('[data-done]').addEventListener('click', (e) => {
+  if (e.target.closest('[data-again]')) {
+    if (made) download(made.blob, made.name);
+    return;
+  }
   if (!e.target.closest('[data-new]')) return;
+  made = null;
   items.clear();
   renderItems();
 });
